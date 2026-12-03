@@ -15,12 +15,12 @@
 //!   reordering and no Unicode accidents).
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -98,6 +98,9 @@ pub struct AppLink {
 impl AppLink {
     /// Create the link and start its writer + manager threads.
     pub fn start(path: PathBuf, out: Arc<Writer>, status: Arc<StatusCell>) -> Arc<Self> {
+        // Snapshot our own executable metadata at startup so we can detect if
+        // the app bundle was upgraded on disk while the browser kept us alive.
+        let _ = startup_binary_state();
         let (outbound, receiver) = mpsc::sync_channel(OUTBOUND_QUEUE);
         let link = Arc::new(Self {
             path,
@@ -369,6 +372,17 @@ impl AppLink {
         // us, so the extension must fall back to the manual approval path.
         let trusted = trusted_from_reply(parsed).unwrap_or(false);
         self.status.set_app_trusted(trusted);
+        // If the app explicitly rejected our code identity (`trusted: false`)
+        // AND our own binary on disk was replaced since this host started
+        // (e.g. a newer version of friendlypass.app was installed while the
+        // browser kept the old host alive), exit cleanly so the extension's
+        // transport reconnects and spawns the updated host binary.
+        if !trusted && action == Some("host-identify") && current_binary_was_replaced() {
+            eprintln!(
+                "friendlypass-browser-host: executable updated on disk and peer trust failed; exiting so the browser respawns the updated host"
+            );
+            std::process::exit(0);
+        }
         true
     }
 
@@ -654,9 +668,90 @@ where
     let _ = thread::Builder::new().name(name.to_owned()).spawn(body);
 }
 
+/// Metadata snapshot of the host executable, used to detect an in-place app
+/// upgrade while the browser keeps an older host process running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl BinaryFingerprint {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        }
+    }
+}
+
+fn startup_binary_state() -> &'static Option<(PathBuf, BinaryFingerprint)> {
+    static STATE: OnceLock<Option<(PathBuf, BinaryFingerprint)>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let fp = BinaryFingerprint::of(&exe)?;
+        Some((exe, fp))
+    })
+}
+
+fn binary_replaced_on_disk(path: &Path, startup: &BinaryFingerprint) -> bool {
+    match BinaryFingerprint::of(path) {
+        Some(current) => current != *startup,
+        // If the binary was temporarily removed, don't exit in a loop.
+        None => false,
+    }
+}
+
+fn current_binary_was_replaced() -> bool {
+    match startup_binary_state() {
+        Some((exe, startup)) => binary_replaced_on_disk(exe, startup),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_fingerprint_detects_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("friendlypass-browser-host");
+        std::fs::write(&bin, b"old-binary").expect("write old");
+        let startup = BinaryFingerprint::of(&bin).expect("startup fingerprint");
+        assert!(!binary_replaced_on_disk(&bin, &startup));
+
+        // Atomic replace (like reinstalling /Applications/friendlypass.app).
+        let replacement = dir.path().join("friendlypass-browser-host.new");
+        std::fs::write(&replacement, b"new-binary-longer").expect("write new");
+        std::fs::rename(&replacement, &bin).expect("replace");
+        assert!(binary_replaced_on_disk(&bin, &startup));
+
+        // Removing the file does not trigger an exit loop.
+        std::fs::remove_file(&bin).expect("remove");
+        assert!(!binary_replaced_on_disk(&bin, &startup));
+    }
 
     #[test]
     fn trusted_accepts_boolean_and_string_forms() {
