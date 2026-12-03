@@ -2725,3 +2725,147 @@ fn generator_options_produce_expected_classes() {
     assert!(pw.chars().all(|c| c.is_ascii_uppercase() || "!@#$%^&*()-_=+[]{};:,.<>?/".contains(c)));
     assert_eq!(friendlypass::commands::generate_password_opts(17, true, true, true, true).len(), 17);
 }
+
+// ---------------------------------------------------------------------------
+// SSH key entry creation (split New Entry chevron + scan / paste)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn new_entry_chevron_opens_ssh_key_dialog_and_imports_discovered_key() {
+    use ed25519_dalek::SigningKey;
+    use friendlypass_ssh_agent::openssh::{collect_identities, write_private_key, SshIdentity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = fresh_sample(&dir);
+    let ssh_dir = dir.path().join("ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+
+    let signing = SigningKey::from_bytes(&[9u8; 32]);
+    let identity = SshIdentity {
+        seed: [9u8; 32],
+        public: signing.verifying_key().as_bytes().to_owned(),
+        comment: "dev@laptop".into(),
+    };
+    let priv_pem = write_private_key(&identity);
+    let pub_line = identity.public_line();
+    std::fs::write(ssh_dir.join("id_ed25519"), &priv_pem).unwrap();
+    std::fs::write(ssh_dir.join("id_ed25519.pub"), &pub_line).unwrap();
+
+    let key = DatabaseKey::new().with_password("testpassword");
+    let path_str = path.display().to_string();
+    let scan_dir = ssh_dir.clone();
+    let mut harness = Harness::new_eframe(move |_cc| {
+        let mut app = friendlypass_gui::App::with_open_database(&path_str, key);
+        app.ssh_scan_dir = Some(scan_dir);
+        app
+    });
+    harness.set_size(egui::Vec2::new(1300.0, 900.0));
+    harness.run();
+
+    // Open the split-button dropdown via its chevron and choose "SSH Key…".
+    harness.get_by_label("New entry type").click();
+    harness.run();
+    harness.get_by_label("SSH Key…").click();
+    harness.run();
+
+    assert!(matches!(
+        harness.state().dialog,
+        friendlypass_gui::dialogs::Dialog::NewSshKey(_)
+    ));
+
+    // The dialog automatically scanned `ssh_dir` and found `id_ed25519`.
+    if let friendlypass_gui::dialogs::Dialog::NewSshKey(d) = &harness.state().dialog {
+        assert_eq!(d.discovered.len(), 1);
+        assert_eq!(d.discovered[0].file_name, "id_ed25519");
+    }
+
+    // Click the discovered key row, then save.
+    harness.get_by_label_contains("id_ed25519  ·  ssh-ed25519").click();
+    harness.run();
+    harness.get_by_label("Save SSH Key").click();
+    harness.run();
+
+    assert!(matches!(
+        harness.state().dialog,
+        friendlypass_gui::dialogs::Dialog::None
+    ));
+    assert!(harness.state().dirty);
+
+    let db = harness.state().db.as_ref().unwrap();
+    let entry = db
+        .iter_all_entries()
+        .find(|e| e.get("Title") == Some("id_ed25519 (dev@laptop)"))
+        .expect("SSH key entry created");
+    assert_eq!(entry.get("Key Type"), Some("ssh-ed25519"));
+    assert_eq!(entry.get("Public Key"), Some(pub_line.trim()));
+    assert!(entry.tags.iter().any(|t| t == "SSH"));
+    assert!(entry.attachments_named().any(|(n, _)| n == "id_ed25519"));
+    assert!(entry.attachments_named().any(|(n, _)| n == "id_ed25519.pub"));
+
+    let (identities, skipped) = collect_identities(db);
+    assert!(skipped.is_empty());
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].public, identity.public);
+}
+
+#[test]
+fn new_ssh_key_dialog_accepts_pasted_private_key() {
+    use ed25519_dalek::SigningKey;
+    use friendlypass_ssh_agent::openssh::{collect_identities, write_private_key, SshIdentity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = fresh_sample(&dir);
+    let empty_ssh = dir.path().join("empty_ssh");
+    std::fs::create_dir_all(&empty_ssh).unwrap();
+
+    let signing = SigningKey::from_bytes(&[11u8; 32]);
+    let identity = SshIdentity {
+        seed: [11u8; 32],
+        public: signing.verifying_key().as_bytes().to_owned(),
+        comment: "pasted@host".into(),
+    };
+    let priv_pem = write_private_key(&identity);
+
+    let key = DatabaseKey::new().with_password("testpassword");
+    let path_str = path.display().to_string();
+    let mut harness = Harness::new_eframe(move |_cc| {
+        let mut app = friendlypass_gui::App::with_open_database(&path_str, key);
+        app.ssh_scan_dir = Some(empty_ssh);
+        app
+    });
+    harness.set_size(egui::Vec2::new(1300.0, 900.0));
+    harness.run();
+
+    harness.state_mut().new_ssh_key_dialog(None);
+    harness.run();
+
+    if let friendlypass_gui::dialogs::Dialog::NewSshKey(d) = &mut harness.state_mut().dialog {
+        assert!(d.discovered.is_empty());
+        d.title = "Pasted Production Key".into();
+        d.title_auto = false;
+        d.private_key = priv_pem;
+        d.passphrase = "optional-pass".into();
+    }
+    harness.run();
+
+    harness.get_by_label("Save SSH Key").click();
+    harness.run();
+
+    assert!(matches!(
+        harness.state().dialog,
+        friendlypass_gui::dialogs::Dialog::None
+    ));
+    let db = harness.state().db.as_ref().unwrap();
+    let entry = db
+        .iter_all_entries()
+        .find(|e| e.get("Title") == Some("Pasted Production Key"))
+        .expect("pasted SSH key entry created");
+    assert_eq!(entry.get("Password"), Some("optional-pass"));
+    assert_eq!(entry.get("Key Type"), Some("ssh-ed25519"));
+    assert!(entry.get("Fingerprint").is_some());
+    assert!(entry.attachments_named().any(|(n, _)| n == "id_ed25519"));
+
+    let (identities, _) = collect_identities(db);
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].public, identity.public);
+}

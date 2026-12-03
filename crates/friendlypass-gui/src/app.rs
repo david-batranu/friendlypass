@@ -203,6 +203,8 @@ pub struct App {
     pub ssh_pool: Option<friendlypass_ssh_agent::server::IdentityPool>,
     /// Socket path for the SSH agent (editable before starting).
     pub ssh_socket: String,
+    /// Directory scanned by the "New SSH Key" dialog (`None` uses `~/.ssh`).
+    pub ssh_scan_dir: Option<PathBuf>,
     /// The running browser-protocol server (friendlypass browser integration).
     pub browser_handle: Option<friendlypass_browser::ServerHandle>,
     pub browser_state: Option<friendlypass_browser::SharedState>,
@@ -309,6 +311,7 @@ impl Default for App {
             ssh_handle: None,
             ssh_pool: None,
             ssh_socket: friendlypass_ssh_agent::default_socket_path().display().to_string(),
+            ssh_scan_dir: None,
             browser_handle: None,
             browser_state: None,
             browser_bridge: None,
@@ -1493,6 +1496,19 @@ impl App {
         self.dialog = Dialog::None;
     }
 
+    /// Open the dedicated "New SSH Key" dialog for the given group.
+    pub fn new_ssh_key_dialog(&mut self, group: Option<GroupId>) {
+        let parent = group
+            .or(self.selected_group)
+            .unwrap_or_else(|| self.db.as_ref().map(|db| db.root().id()).expect("db open"));
+        let scan_dir = self
+            .ssh_scan_dir
+            .clone()
+            .or_else(crate::ssh_keys::default_ssh_dir);
+        self.inline_edit = None;
+        self.dialog = Dialog::NewSshKey(Box::new(dialogs::SshKeyDialog::new(parent, scan_dir)));
+    }
+
     /// Open the entry editor for an existing entry (loads its fields).
     pub fn edit_entry_dialog(&mut self, id: keepass::db::EntryId) {
         let Some(db) = self.db.as_ref() else { return };
@@ -1854,12 +1870,33 @@ impl App {
     /// (other things to add), Lock, Save, and the gear menu (settings and
     /// tools).
     fn toolbar_actions(&mut self, ui: &mut Ui) {
-        if ui
-            .add(crate::theme::primary_button("New Entry"))
-            .on_hover_text("New entry (Cmd/Ctrl+N)")
-            .clicked()
+        let mut open_login = false;
+        let mut open_ssh_key = false;
+        if crate::theme::primary_split_button(
+            ui,
+            "new-entry",
+            "New Entry",
+            "New entry (Cmd/Ctrl+N)",
+            "New entry type",
+            |ui| {
+                if ui.button("Login / Entry").clicked() {
+                    open_login = true;
+                    ui.close();
+                }
+                if ui.button("SSH Key…").clicked() {
+                    open_ssh_key = true;
+                    ui.close();
+                }
+            },
+        )
+        .clicked()
         {
+            open_login = true;
+        }
+        if open_login {
             self.new_entry_dialog(self.selected_group);
+        } else if open_ssh_key {
+            self.new_ssh_key_dialog(self.selected_group);
         }
         crate::theme::icon_menu(ui, "add-menu", "Add", crate::theme::draw_plus_icon, |ui| {
             if ui.button("New Group…").clicked() {

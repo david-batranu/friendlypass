@@ -295,6 +295,130 @@ pub fn primary_button(text: &str) -> egui::Button<'static> {
         .corner_radius(CornerRadius::same(8))
 }
 
+/// A filled primary split button: clicking the main label triggers the default
+/// action (returned as the `Response`), while clicking the attached downward
+/// chevron opens a dropdown menu (e.g. "New Entry" | "v" → "SSH Key…").
+pub fn primary_split_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    hover_text: &str,
+    menu_label: &str,
+    add_menu: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let font = FontId::new(13.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, p().on_accent);
+    let height = ui.spacing().interact_size.y.max(26.0);
+    let main_w = (galley.size().x + 22.0).max(72.0);
+    let chevron_w = 24.0;
+    let total_size = Vec2::new(main_w + chevron_w, height);
+
+    let (rect, _) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+    let main_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.min.x + main_w, rect.max.y),
+    );
+    let chevron_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + main_w, rect.min.y),
+        rect.max,
+    );
+
+    let main_resp = ui
+        .interact(
+            main_rect,
+            ui.scope_id().with(("split-main", id_salt)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let chevron_resp = ui
+        .interact(
+            chevron_rect,
+            ui.scope_id().with(("split-chevron", id_salt)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = CornerRadius::same(8);
+        painter.rect_filled(rect, radius, p().accent);
+
+        let down = ui.input(|i| i.pointer.primary_down());
+        if main_resp.hovered() {
+            let tint = if down {
+                Color32::from_black_alpha(32)
+            } else {
+                Color32::from_white_alpha(24)
+            };
+            painter.rect_filled(
+                main_rect,
+                CornerRadius {
+                    nw: 8,
+                    sw: 8,
+                    ne: 0,
+                    se: 0,
+                },
+                tint,
+            );
+        }
+        if chevron_resp.hovered() {
+            let tint = if down {
+                Color32::from_black_alpha(32)
+            } else {
+                Color32::from_white_alpha(24)
+            };
+            painter.rect_filled(
+                chevron_rect,
+                CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 8,
+                    se: 8,
+                },
+                tint,
+            );
+        }
+
+        // Subtle divider between the main action and the dropdown chevron.
+        let div_x = main_rect.right();
+        painter.line_segment(
+            [
+                egui::pos2(div_x, rect.top() + 5.0),
+                egui::pos2(div_x, rect.bottom() - 5.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(72)),
+        );
+
+        // Main label.
+        let text_pos = egui::pos2(
+            main_rect.center().x - galley.size().x / 2.0,
+            main_rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(text_pos, galley, p().on_accent);
+
+        // Downward chevron.
+        let c = chevron_rect.center();
+        let stroke = Stroke::new(1.6, p().on_accent);
+        painter.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(0.0, 2.0)], stroke);
+        painter.line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(3.5, -1.5)], stroke);
+    }
+
+    let main_resp = main_resp.on_hover_text(hover_text);
+    main_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+
+    let chevron_resp = chevron_resp.on_hover_text(menu_label);
+    chevron_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, menu_label));
+
+    egui::Popup::menu(&chevron_resp).show(|ui| {
+        ui.set_min_width(190.0);
+        add_menu(ui);
+    });
+
+    main_resp
+}
+
 /// A filled red button for the confirming action of a destructive dialog
 /// (delete, empty the recycle bin), so it never reads as a routine "OK".
 pub fn danger_button(text: &str) -> egui::Button<'static> {

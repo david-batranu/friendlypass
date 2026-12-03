@@ -21,6 +21,7 @@ pub mod dialogs;
 pub mod icons;
 pub mod macos_provider;
 pub mod refs;
+pub mod ssh_keys;
 pub mod startup;
 pub mod theme;
 pub mod totp;

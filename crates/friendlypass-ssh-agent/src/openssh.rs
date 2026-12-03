@@ -142,6 +142,171 @@ pub fn looks_like_private_key(content: &[u8]) -> bool {
     content.starts_with(PRIVATE_KEY_HEADER.as_bytes())
 }
 
+/// Metadata extracted from a private key file (OpenSSH or PEM), without
+/// requiring decryption of the private section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateKeyInfo {
+    /// Key algorithm name, e.g. `"ssh-ed25519"`, `"ssh-rsa"`, `"ecdsa-sha2-nistp256"`, `"RSA (PEM)"`.
+    pub key_type: String,
+    /// `true` when the private key is protected by a passphrase.
+    pub encrypted: bool,
+    /// `SHA256:<base64-nopad>` fingerprint when a public blob is available.
+    pub fingerprint: Option<String>,
+    /// One-line OpenSSH public key (`<type> <base64>[ <comment>]`) when available.
+    pub public_key: Option<String>,
+    /// Embedded comment (available for unencrypted OpenSSH keys).
+    pub comment: Option<String>,
+    /// Whether `friendlypass-ssh-agent` can currently serve this key directly.
+    pub agent_supported: bool,
+}
+
+/// Compute `SHA256:<base64-nopad>` fingerprint of an SSH wire public-key blob.
+pub fn fingerprint_public_blob(pubblob: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(pubblob);
+    format!("SHA256:{}", B64.encode(digest).trim_end_matches('='))
+}
+
+/// Parse an OpenSSH `.pub` line (`<type> <base64>[ <comment>]`) into
+/// `(key_type, fingerprint, comment)`.
+pub fn inspect_public_key_line(line: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let key_type = parts.next()?.trim();
+    let b64 = parts.next()?.trim();
+    if key_type.is_empty() || b64.is_empty() {
+        return None;
+    }
+    let blob = B64.decode(b64.as_bytes()).ok()?;
+    let mut r = BlobReader::new(&blob);
+    let blob_type = std::str::from_utf8(r.read_string().ok()?).ok()?;
+    if blob_type != key_type {
+        return None;
+    }
+    let comment = parts
+        .next()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
+    Some((key_type.to_owned(), fingerprint_public_blob(&blob), comment))
+}
+
+/// Inspect an OpenSSH or PEM private key and extract its type, encryption
+/// status, and (for OpenSSH keys) public key and SHA-256 fingerprint.
+pub fn inspect_private_key(content: &[u8]) -> Result<PrivateKeyInfo> {
+    let text = std::str::from_utf8(content).context("private key is not valid UTF-8")?;
+    let trimmed = text.trim();
+    if trimmed.starts_with(PRIVATE_KEY_HEADER) {
+        if !trimmed.contains(PRIVATE_KEY_FOOTER) {
+            bail!("missing OpenSSH private key footer");
+        }
+        let body = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with(PRIVATE_KEY_HEADER)
+                    && !l.starts_with(PRIVATE_KEY_FOOTER)
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        let raw = B64
+            .decode(body.as_bytes())
+            .map_err(|e| anyhow!("invalid private key base64: {e}"))?;
+        let mut r = BlobReader::new(&raw);
+        let magic = r.read_bytes(15)?;
+        if magic != b"openssh-key-v1\x00" {
+            bail!("not an openssh-key-v1 private key");
+        }
+        let cipher = r.read_string()?;
+        let _kdf = r.read_string()?;
+        let _kdf_options = r.read_string()?;
+        let nkeys = r.read_u32()?;
+        if nkeys == 0 {
+            bail!("private key contains no keys");
+        }
+        let pubblob = r.read_string()?;
+        let mut pr = BlobReader::new(pubblob);
+        let key_type = std::str::from_utf8(pr.read_string()?)
+            .context("invalid key type")?
+            .to_owned();
+        let encrypted = cipher != b"none";
+        let fingerprint = fingerprint_public_blob(pubblob);
+        let comment = if !encrypted {
+            parse_private_key(trimmed.as_bytes(), "")
+                .ok()
+                .map(|id| id.comment)
+                .filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let pub_b64 = B64.encode(pubblob);
+        let public_key = match &comment {
+            Some(c) => format!("{key_type} {pub_b64} {c}"),
+            None => format!("{key_type} {pub_b64}"),
+        };
+        let agent_supported = !encrypted
+            && key_type == "ssh-ed25519"
+            && parse_private_key(trimmed.as_bytes(), "").is_ok();
+        return Ok(PrivateKeyInfo {
+            key_type,
+            encrypted,
+            fingerprint: Some(fingerprint),
+            public_key: Some(public_key),
+            comment,
+            agent_supported,
+        });
+    }
+
+    const PEM_HEADERS: &[(&str, &str, &str)] = &[
+        (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "RSA (PEM)",
+        ),
+        (
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----END EC PRIVATE KEY-----",
+            "ECDSA (PEM)",
+        ),
+        (
+            "-----BEGIN DSA PRIVATE KEY-----",
+            "-----END DSA PRIVATE KEY-----",
+            "DSA (PEM)",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+            "PKCS#8 (PEM)",
+        ),
+        (
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----END ENCRYPTED PRIVATE KEY-----",
+            "PKCS#8 (PEM)",
+        ),
+    ];
+
+    for (header, footer, label) in PEM_HEADERS {
+        if trimmed.starts_with(header) {
+            if !trimmed.contains(footer) {
+                bail!("missing PEM private key footer");
+            }
+            let encrypted =
+                header.contains("ENCRYPTED") || trimmed.contains("Proc-Type: 4,ENCRYPTED");
+            return Ok(PrivateKeyInfo {
+                key_type: (*label).to_owned(),
+                encrypted,
+                fingerprint: None,
+                public_key: None,
+                comment: None,
+                agent_supported: false,
+            });
+        }
+    }
+
+    bail!("not a recognised OpenSSH or PEM private key")
+}
+
 /// Parse an unencrypted OpenSSH private key (any embedded key type; only
 /// `ssh-ed25519` yields an identity).
 pub fn parse_private_key(content: &[u8], comment_hint: &str) -> Result<SshIdentity> {

@@ -49,6 +49,80 @@ pub enum Dialog {
     Export(Box<ExportDialog>),
     /// Startup settings: launch at login and auto-unlock.
     Settings,
+    /// Dedicated SSH Key entry creator (scans ~/.ssh, browse file, or paste).
+    NewSshKey(Box<SshKeyDialog>),
+}
+
+/// State of the "New SSH Key" modal dialog.
+pub struct SshKeyDialog {
+    pub group: GroupId,
+    pub scan_dir: Option<std::path::PathBuf>,
+    pub discovered: Vec<crate::ssh_keys::DiscoveredSshKey>,
+    pub selected_path: Option<std::path::PathBuf>,
+    pub title: String,
+    pub title_auto: bool,
+    pub attachment_name: String,
+    pub private_key: String,
+    pub public_key: String,
+    pub passphrase: String,
+    pub show_passphrase: bool,
+    pub notes: String,
+    pub tags: String,
+    pub error: String,
+    pub focus_title: bool,
+}
+
+impl SshKeyDialog {
+    pub fn new(group: GroupId, scan_dir: Option<std::path::PathBuf>) -> Self {
+        let discovered = scan_dir
+            .as_deref()
+            .map(crate::ssh_keys::scan_ssh_dir)
+            .unwrap_or_default();
+        SshKeyDialog {
+            group,
+            scan_dir,
+            discovered,
+            selected_path: None,
+            title: String::new(),
+            title_auto: true,
+            attachment_name: String::new(),
+            private_key: String::new(),
+            public_key: String::new(),
+            passphrase: String::new(),
+            show_passphrase: false,
+            notes: String::new(),
+            tags: "SSH".into(),
+            error: String::new(),
+            focus_title: true,
+        }
+    }
+
+    pub fn rescan(&mut self) {
+        self.discovered = self
+            .scan_dir
+            .as_deref()
+            .map(crate::ssh_keys::scan_ssh_dir)
+            .unwrap_or_default();
+    }
+
+    pub fn load_from_path(&mut self, path: &std::path::Path) {
+        match crate::ssh_keys::load_key_file(path) {
+            Ok((file_name, text, info, pub_line)) => {
+                self.selected_path = Some(path.to_path_buf());
+                self.private_key = text;
+                self.public_key = pub_line.unwrap_or_default();
+                self.attachment_name = file_name.clone();
+                if self.title_auto || self.title.trim().is_empty() {
+                    self.title = crate::ssh_keys::suggest_title(&info, &file_name);
+                    self.title_auto = true;
+                }
+                self.error.clear();
+            }
+            Err(err) => {
+                self.error = format!("{err:#}");
+            }
+        }
+    }
 }
 
 /// State of the import dialog.
@@ -3006,6 +3080,296 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             if !close_clicked && open {
                 app.dialog = Dialog::Settings;
+            }
+        }
+        Dialog::NewSshKey(mut d) => {
+            let mut save_clicked = false;
+            let mut cancel_clicked = false;
+            let open = modal_window(ctx, "new-ssh-key", "New SSH Key", 600.0, |ui| {
+                // 1. Auto-discovered keys from ~/.ssh + Browse button.
+                ui.horizontal(|ui| {
+                    let dir_label = d
+                        .scan_dir
+                        .as_ref()
+                        .map(|p| format!("Detected keys ({})", p.display()))
+                        .unwrap_or_else(|| "Detected keys".into());
+                    ui.strong(dir_label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Browse File…").clicked() {
+                            let mut picker = rfd::FileDialog::new()
+                                .set_title("Select SSH private key");
+                            if let Some(dir) = &d.scan_dir {
+                                if dir.is_dir() {
+                                    picker = picker.set_directory(dir);
+                                }
+                            }
+                            if let Some(path) = picker.pick_file() {
+                                d.load_from_path(&path);
+                            }
+                        }
+                        if ui.button("Rescan").clicked() {
+                            d.rescan();
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                if d.discovered.is_empty() {
+                    ui.weak(
+                        "No SSH private keys found automatically. Browse for a file or paste a private key below.",
+                    );
+                } else {
+                    let mut picked: Option<std::path::PathBuf> = None;
+                    egui::Frame::group(ui.style())
+                        .fill(crate::theme::p().sidebar)
+                        .stroke(egui::Stroke::new(1.0, crate::theme::p().border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("ssh-discovered-keys")
+                                .max_height(115.0)
+                                .show(ui, |ui| {
+                                    for key in &d.discovered {
+                                        let selected =
+                                            d.selected_path.as_deref() == Some(key.path.as_path());
+                                        let mut summary = format!(
+                                            "{}  ·  {}",
+                                            key.file_name, key.info.key_type
+                                        );
+                                        if key.info.encrypted {
+                                            summary.push_str("  ·  encrypted");
+                                        }
+                                        if let Some(fp) = &key.info.fingerprint {
+                                            let short: String = fp.chars().take(24).collect();
+                                            summary.push_str(&format!("  ·  {short}…"));
+                                        }
+                                        if ui.selectable_label(selected, summary).clicked() {
+                                            picked = Some(key.path.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    if let Some(path) = picked {
+                        d.load_from_path(&path);
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let field_width = (ui.available_width() - 125.0).max(200.0);
+
+                form_row(ui, "Title:", |ui, id| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.title)
+                            .hint_text("e.g. GitHub Deploy Key")
+                            .desired_width(field_width),
+                    );
+                    if std::mem::take(&mut d.focus_title) {
+                        resp.request_focus();
+                    }
+                    if resp.changed() {
+                        d.title_auto = false;
+                    }
+                    resp.labelled_by(id);
+                });
+
+                ui.add_space(4.0);
+                ui.label("Private Key:");
+                egui::ScrollArea::vertical()
+                    .id_salt("ssh-private-key-input")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut d.private_key)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(5)
+                                .desired_width(ui.available_width())
+                                .hint_text(
+                                    "-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----",
+                                ),
+                        );
+                        if resp.changed() {
+                            d.selected_path = None;
+                            d.error.clear();
+                            if let Ok(info) =
+                                friendlypass_ssh_agent::openssh::inspect_private_key(
+                                    d.private_key.as_bytes(),
+                                )
+                            {
+                                if d.attachment_name.trim().is_empty() {
+                                    d.attachment_name =
+                                        crate::ssh_keys::default_attachment_name(&info.key_type)
+                                            .to_owned();
+                                }
+                                if d.title_auto || d.title.trim().is_empty() {
+                                    d.title =
+                                        crate::ssh_keys::suggest_title(&info, &d.attachment_name);
+                                    d.title_auto = true;
+                                }
+                                if let Some(pub_key) = info.public_key {
+                                    d.public_key = pub_key;
+                                }
+                            }
+                        }
+                    });
+
+                // Live key inspection feedback.
+                if d.private_key.trim().is_empty() {
+                    ui.weak("Select a detected key above, browse a file, or paste a private key.");
+                } else {
+                    match friendlypass_ssh_agent::openssh::inspect_private_key(
+                        d.private_key.as_bytes(),
+                    ) {
+                        Ok(info) => {
+                            let mut status = format!("Detected: {}", info.key_type);
+                            if info.encrypted {
+                                status.push_str(" · Passphrase-protected");
+                            }
+                            if let Some(fp) = &info.fingerprint {
+                                status.push_str(&format!(" · {fp}"));
+                            }
+                            if info.agent_supported {
+                                status.push_str(" · Ready for SSH Agent");
+                            }
+                            ui.colored_label(crate::theme::p().accent, status);
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                crate::theme::p().danger,
+                                format!("Unrecognised key format: {err}"),
+                            );
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                form_row(ui, "Passphrase:", |ui, id| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.passphrase)
+                            .password(!d.show_passphrase)
+                            .hint_text("Optional (saved in entry Password field)")
+                            .desired_width((field_width - 64.0).max(140.0)),
+                    );
+                    resp.labelled_by(id);
+                    if ui
+                        .button(if d.show_passphrase { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        d.show_passphrase = !d.show_passphrase;
+                    }
+                });
+                form_row(ui, "Attachment:", |ui, id| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.attachment_name)
+                            .hint_text("id_ed25519")
+                            .desired_width(field_width),
+                    )
+                    .labelled_by(id);
+                });
+                form_row(ui, "Tags:", |ui, id| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.tags)
+                            .hint_text("SSH")
+                            .desired_width(field_width),
+                    )
+                    .labelled_by(id);
+                });
+                form_row(ui, "Notes:", |ui, id| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut d.notes)
+                            .desired_rows(2)
+                            .desired_width(field_width),
+                    )
+                    .labelled_by(id);
+                });
+
+                if !d.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(crate::theme::p().danger, &d.error);
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let can_save =
+                        !d.title.trim().is_empty() && !d.private_key.trim().is_empty();
+                    if ui
+                        .add_enabled(can_save, crate::theme::primary_button("Save SSH Key"))
+                        .clicked()
+                    {
+                        save_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+            if save_clicked {
+                match friendlypass_ssh_agent::openssh::inspect_private_key(d.private_key.as_bytes())
+                {
+                    Ok(mut info) => {
+                        let pub_opt = (!d.public_key.trim().is_empty())
+                            .then_some(d.public_key.trim());
+                        if let Some(pub_line) = pub_opt {
+                            if let Some((pub_type, fp, _)) =
+                                friendlypass_ssh_agent::openssh::inspect_public_key_line(pub_line)
+                            {
+                                if info.fingerprint.is_none() {
+                                    info.fingerprint = Some(fp);
+                                }
+                                if info.key_type.ends_with("(PEM)") {
+                                    info.key_type = pub_type;
+                                }
+                            }
+                        }
+                        let title = d.title.trim().to_owned();
+                        let created = app.db.as_mut().and_then(|db| {
+                            crate::ssh_keys::create_ssh_key_entry(
+                                db,
+                                &crate::ssh_keys::NewSshKeyParams {
+                                    group: d.group,
+                                    title: &title,
+                                    attachment_name: &d.attachment_name,
+                                    private_key: &d.private_key,
+                                    public_key: pub_opt,
+                                    passphrase: &d.passphrase,
+                                    notes: &d.notes,
+                                    tags: &d.tags,
+                                    info: &info,
+                                },
+                            )
+                        });
+                        if let Some(id) = created {
+                            app.dirty = true;
+                            app.selected_entry = Some(id);
+                            app.selection_anchor = Some(id);
+                            app.selected_entries.clear();
+                            app.selected_entries.insert(id);
+                            app.status = format!("Added SSH key '{title}'");
+                            if let (Some(pool), Some(db)) =
+                                (app.ssh_pool.as_ref(), app.db.as_ref())
+                            {
+                                let (ids, _) =
+                                    friendlypass_ssh_agent::openssh::collect_identities(db);
+                                if let Ok(mut guard) = pool.lock() {
+                                    *guard = ids;
+                                }
+                            }
+                        } else {
+                            d.error = "Unable to add entry to the selected group.".into();
+                            app.dialog = Dialog::NewSshKey(d);
+                        }
+                    }
+                    Err(err) => {
+                        d.error = format!("Invalid SSH private key: {err}");
+                        app.dialog = Dialog::NewSshKey(d);
+                    }
+                }
+            } else if !cancel_clicked && open {
+                app.dialog = Dialog::NewSshKey(d);
             }
         }
     }
