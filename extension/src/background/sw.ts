@@ -72,7 +72,7 @@ import {
 } from "../common/platform";
 import { openPopupWindow } from "../common/popup";
 
-const EXTENSION_VERSION = "0.1.5";
+const EXTENSION_VERSION = "0.1.6";
 
 let transport: NativeTransport | null = null;
 let stateStore: StateStore | null = null;
