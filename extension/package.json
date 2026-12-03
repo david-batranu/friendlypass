@@ -1,6 +1,6 @@
 {
   "name": "friendlypass-extension",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "friendlypass browser extension (MV3): native-messaging transport, protocol client, content fill engine",
   "license": "GPL-3.0-only",
