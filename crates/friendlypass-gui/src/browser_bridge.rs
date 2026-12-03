@@ -848,6 +848,8 @@ fn sync(app: &mut App, push: &friendlypass_browser::PushHub) -> bool {
             state.locked = true;
             state.entries.clear();
             state.groups.clear();
+            state.passkeys.clear();
+            state.associations.clear();
             state.db_hash.clear();
             was
         };
@@ -864,10 +866,13 @@ fn sync(app: &mut App, push: &friendlypass_browser::PushHub) -> bool {
         (state.locked, state.db_hash.clone(), state.snapshot_signature)
     };
     let switched = !old_hash.is_empty() && old_hash != new_hash;
+    // Unlocking from a locked/uninitialized state (including fresh startup
+    // before unlock) or switching to a different database: the newly opened
+    // database's metadata owns the association list.
+    let load_associations = was_locked || old_hash.is_empty() || switched;
 
     let mut associations_changed = false;
-    if switched {
-        // A different database: its metadata owns the association list.
+    if load_associations {
         let mut state = lock_state(&shared);
         state.associations = associations_from_database(db);
         state.associations_changed = false;
@@ -892,7 +897,7 @@ fn sync(app: &mut App, push: &friendlypass_browser::PushHub) -> bool {
         state.snapshot_signature = signature;
         state.db_hash = snapshot.db_hash.clone();
         state.allow_localhost_passkeys = app.prefs.allow_localhost_passkeys;
-        if !switched {
+        if !load_associations {
             // Preserve a just-approved association that may have landed after
             // the snapshot was read; revocations were already removed.
             for (id, key) in snapshot.associations {
@@ -1675,5 +1680,95 @@ mod tests {
     fn title_comes_from_the_url_host() {
         assert_eq!(title_for_url("https://www.example.com/login"), "example.com");
         assert_eq!(title_for_url("not a url"), "not a url");
+    }
+
+    fn db_with_association(id: &str, key: &str) -> Database {
+        let mut db = Database::new();
+        db.meta.custom_data.insert(
+            format!("{}{id}", friendlypass_browser::BROWSER_CUSTOM_DATA_PREFIX),
+            CustomDataItem {
+                value: Some(CustomDataValue::String(key.to_owned())),
+                last_modification_time: None,
+            },
+        );
+        db
+    }
+
+    #[test]
+    fn unlock_after_locked_startup_preserves_saved_associations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.kdbx");
+        let db_key = keepass::DatabaseKey::new().with_password("secret");
+        let initial = db_with_association("Chrome · 3f9a", "saved-browser-key");
+        friendlypass::saveutil::save(&path, &initial, db_key.clone()).expect("save vault");
+
+        // Mirrors `start_inner` when `App::new` starts while the database is locked.
+        let shared: SharedState = Arc::new(Mutex::new(ServiceState {
+            locked: true,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            ..Default::default()
+        }));
+        let push = friendlypass_browser::PushHub::default();
+
+        let mut app = App::default();
+        app.db_path = path.display().to_string();
+        app.browser_state = Some(Arc::clone(&shared));
+
+        // User unlocks the database after startup.
+        app.db = Some(friendlypass::saveutil::open(&path, db_key.clone()).expect("open vault"));
+        app.db_key = Some(db_key.clone());
+        app.dirty = false;
+
+        sync(&mut app, &push);
+
+        let served = lock_state(&shared).associations.clone();
+        assert_eq!(
+            served.get("Chrome · 3f9a").map(String::as_str),
+            Some("saved-browser-key"),
+            "unlocking after a locked startup must load saved associations into the browser server"
+        );
+        assert!(!app.dirty, "unlocking must not dirty the database");
+
+        let reloaded = friendlypass::saveutil::open(&path, db_key).expect("reopen vault");
+        let on_disk = associations_from_database(&reloaded);
+        assert_eq!(
+            on_disk.get("Chrome · 3f9a").map(String::as_str),
+            Some("saved-browser-key"),
+            "unlocking after a locked startup must not wipe saved associations on disk"
+        );
+    }
+
+    #[test]
+    fn lock_and_unlock_different_database_loads_second_database_associations() {
+        let shared: SharedState = Arc::new(Mutex::new(ServiceState {
+            locked: true,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            ..Default::default()
+        }));
+        let push = friendlypass_browser::PushHub::default();
+
+        let mut app = App::default();
+        app.browser_state = Some(Arc::clone(&shared));
+        app.db = Some(db_with_association("browser-a", "key-a"));
+        sync(&mut app, &push);
+        assert_eq!(
+            lock_state(&shared).associations.get("browser-a").map(String::as_str),
+            Some("key-a")
+        );
+
+        // Lock, then unlock a different database.
+        app.db = None;
+        sync(&mut app, &push);
+        assert!(lock_state(&shared).locked);
+        assert!(lock_state(&shared).associations.is_empty());
+
+        app.db = Some(db_with_association("browser-b", "key-b"));
+        sync(&mut app, &push);
+        let served = lock_state(&shared).associations.clone();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served.get("browser-b").map(String::as_str), Some("key-b"));
+        let on_db = associations_from_database(app.db.as_ref().unwrap());
+        assert_eq!(on_db.len(), 1);
+        assert_eq!(on_db.get("browser-b").map(String::as_str), Some("key-b"));
     }
 }
