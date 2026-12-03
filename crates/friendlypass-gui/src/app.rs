@@ -205,6 +205,15 @@ pub struct App {
     pub ssh_socket: String,
     /// Directory scanned by the "New SSH Key" dialog (`None` uses `~/.ssh`).
     pub ssh_scan_dir: Option<PathBuf>,
+    /// Cached `(identities, skipped)` for the open SSH Agent dialog so
+    /// passphrase-protected keys are not re-decrypted on every frame.
+    pub ssh_dialog_cache: Option<(Vec<friendlypass_ssh_agent::openssh::SshIdentity>, Vec<String>)>,
+    /// Override for the OS SSH agent endpoint (tests point this at a temp socket).
+    pub ssh_system_endpoint_override: Option<String>,
+    /// Public key blobs currently pushed into the OS SSH agent (removed on lock/exit).
+    pub ssh_system_loaded: Vec<Vec<u8>>,
+    /// Errors from the most recent system SSH agent sync.
+    pub ssh_system_errors: Vec<String>,
     /// The running browser-protocol server (friendlypass browser integration).
     pub browser_handle: Option<friendlypass_browser::ServerHandle>,
     pub browser_state: Option<friendlypass_browser::SharedState>,
@@ -312,6 +321,10 @@ impl Default for App {
             ssh_pool: None,
             ssh_socket: friendlypass_ssh_agent::default_socket_path().display().to_string(),
             ssh_scan_dir: None,
+            ssh_dialog_cache: None,
+            ssh_system_endpoint_override: None,
+            ssh_system_loaded: Vec::new(),
+            ssh_system_errors: Vec::new(),
             browser_handle: None,
             browser_state: None,
             browser_bridge: None,
@@ -587,6 +600,7 @@ impl App {
                 self.last_activity = std::time::Instant::now();
                 self.status = format!("Unlocked {path} automatically");
                 crate::browser_bridge::start_background(self);
+                self.sync_system_ssh_agent();
                 true
             }
             Err(e) => {
@@ -722,6 +736,7 @@ impl App {
                 self.update_saved_secret(&opened);
                 self.password.clear();
                 crate::browser_bridge::start_background(self);
+                self.sync_system_ssh_agent();
             }
             Err(e) => {
                 self.unlock_error = e.message().to_owned();
@@ -795,6 +810,8 @@ impl App {
     pub fn lock(&mut self) {
         // A copied password must not outlive the unlocked session.
         self.clear_clipboard_now();
+        self.unload_system_ssh_agent();
+        self.ssh_dialog_cache = None;
         self.focus_password = true;
         self.auto_lock_postponed = false;
         self.selection_anchor = None;
@@ -2257,7 +2274,60 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.unload_system_ssh_agent();
         self.tray.sync(false, false);
+    }
+}
+
+impl App {
+    /// OS SSH agent endpoint (`$SSH_AUTH_SOCK` on Unix,
+    /// `\\.\pipe\openssh-ssh-agent` on Windows), or the test override.
+    pub fn system_ssh_agent_endpoint(&self) -> Option<String> {
+        self.ssh_system_endpoint_override
+            .clone()
+            .or_else(friendlypass_ssh_agent::client::system_agent_endpoint)
+    }
+
+    /// Push all unlocked database SSH keys into the OS's running SSH agent
+    /// when `prefs.ssh_agent_enabled` is on (KeePassXC-style).
+    pub fn sync_system_ssh_agent(&mut self) {
+        if !self.prefs.ssh_agent_enabled || self.db.is_none() {
+            self.unload_system_ssh_agent();
+            return;
+        }
+        let Some(endpoint) = self.system_ssh_agent_endpoint() else {
+            self.ssh_system_errors = vec![
+                "No system SSH agent found (SSH_AUTH_SOCK is not set).".into(),
+            ];
+            return;
+        };
+        let (identities, _) = self
+            .db
+            .as_ref()
+            .map(friendlypass_ssh_agent::openssh::collect_identities)
+            .unwrap_or_default();
+        if !self.ssh_system_loaded.is_empty() {
+            friendlypass_ssh_agent::client::remove_identities(&endpoint, &self.ssh_system_loaded);
+            self.ssh_system_loaded.clear();
+        }
+        let (added, errors) =
+            friendlypass_ssh_agent::client::add_identities(&endpoint, &identities);
+        self.ssh_system_loaded = added;
+        self.ssh_system_errors = errors;
+    }
+
+    /// Remove any SSH keys previously pushed into the OS SSH agent.
+    pub fn unload_system_ssh_agent(&mut self) {
+        if !self.ssh_system_loaded.is_empty() {
+            if let Some(endpoint) = self.system_ssh_agent_endpoint() {
+                friendlypass_ssh_agent::client::remove_identities(
+                    &endpoint,
+                    &self.ssh_system_loaded,
+                );
+            }
+            self.ssh_system_loaded.clear();
+        }
+        self.ssh_system_errors.clear();
     }
 }
 

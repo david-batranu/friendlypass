@@ -2741,11 +2741,11 @@ fn new_entry_chevron_opens_ssh_key_dialog_and_imports_discovered_key() {
     std::fs::create_dir_all(&ssh_dir).unwrap();
 
     let signing = SigningKey::from_bytes(&[9u8; 32]);
-    let identity = SshIdentity {
-        seed: [9u8; 32],
-        public: signing.verifying_key().as_bytes().to_owned(),
-        comment: "dev@laptop".into(),
-    };
+    let identity = SshIdentity::ed25519(
+        [9u8; 32],
+        signing.verifying_key().as_bytes().to_owned(),
+        "dev@laptop",
+    );
     let priv_pem = write_private_key(&identity);
     let pub_line = identity.public_line();
     std::fs::write(ssh_dir.join("id_ed25519"), &priv_pem).unwrap();
@@ -2805,7 +2805,7 @@ fn new_entry_chevron_opens_ssh_key_dialog_and_imports_discovered_key() {
     let (identities, skipped) = collect_identities(db);
     assert!(skipped.is_empty());
     assert_eq!(identities.len(), 1);
-    assert_eq!(identities[0].public, identity.public);
+    assert_eq!(identities[0].public_blob(), identity.public_blob());
 }
 
 #[test]
@@ -2819,11 +2819,11 @@ fn new_ssh_key_dialog_accepts_pasted_private_key() {
     std::fs::create_dir_all(&empty_ssh).unwrap();
 
     let signing = SigningKey::from_bytes(&[11u8; 32]);
-    let identity = SshIdentity {
-        seed: [11u8; 32],
-        public: signing.verifying_key().as_bytes().to_owned(),
-        comment: "pasted@host".into(),
-    };
+    let identity = SshIdentity::ed25519(
+        [11u8; 32],
+        signing.verifying_key().as_bytes().to_owned(),
+        "pasted@host",
+    );
     let priv_pem = write_private_key(&identity);
 
     let key = DatabaseKey::new().with_password("testpassword");
@@ -2867,5 +2867,5 @@ fn new_ssh_key_dialog_accepts_pasted_private_key() {
 
     let (identities, _) = collect_identities(db);
     assert_eq!(identities.len(), 1);
-    assert_eq!(identities[0].public, identity.public);
+    assert_eq!(identities[0].public_blob(), identity.public_blob());
 }

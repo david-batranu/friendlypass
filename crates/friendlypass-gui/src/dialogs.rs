@@ -1893,71 +1893,105 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
         Dialog::SshAgent => {
-            #[cfg(windows)]
-            {
-                unavailable_dialog(
-                    ctx,
-                    app,
-                    Dialog::SshAgent,
-                    "SSH Agent",
-                    "The SSH agent serves keys over a Unix domain socket. A Windows \
-                     named-pipe transport is planned; this build does not provide the \
-                     agent yet.",
-                );
-            }
-            #[cfg(not(windows))]
-            {
-            // Unix: the real agent UI (keys, socket path, start/stop).
-            let open: bool;
             let mut close_clicked = false;
             let mut start_clicked = false;
             let mut stop_clicked = false;
-            open = modal_window(ctx, "ssh-agent", "SSH Agent", 560.0, |ui| {
-                    // Detect SSH keys in entry attachments (live, so new
-                    // attachments appear without reopening the window).
-                    let (identities, skipped) = app
-                        .db
+            let mut refresh_clicked = false;
+            let mut system_toggled = false;
+            // Decrypt passphrase-protected keys once when opening (or on
+            // Refresh) rather than running bcrypt on every GUI frame.
+            let (identities, skipped) = app
+                .ssh_dialog_cache
+                .get_or_insert_with(|| {
+                    app.db
                         .as_ref()
                         .map(friendlypass_ssh_agent::openssh::collect_identities)
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                })
+                .clone();
+            let system_endpoint = app.system_ssh_agent_endpoint();
+            let open = modal_window(ctx, "ssh-agent", "SSH Agent", 580.0, |ui| {
+                ui.label(
+                    "SSH keys attached to entries can be added automatically to your \
+                     system SSH agent on unlock (and removed on lock), with no environment \
+                     changes required.",
+                );
+                ui.separator();
 
-                    ui.label(
-                        "SSH keys attached to entries are served over the ssh-agent protocol, \
-                         so SSH clients can use the keys stored in this database.",
+                if identities.is_empty() {
+                    ui.label("No SSH keys found in entry attachments.");
+                    ui.weak(
+                        "Attach an OpenSSH private key (e.g. id_ed25519, id_rsa) to an entry. \
+                         Supported: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384 \
+                         (passphrase-protected keys use the entry's Password field).",
                     );
-                    ui.separator();
-
-                    if identities.is_empty() {
-                        ui.label("No SSH keys found in entry attachments.");
-                        ui.weak(
-                            "Attach an OpenSSH private key (e.g. id_ed25519) to an entry to serve it. \
-                             Supported: unencrypted ssh-ed25519.",
-                        );
-                    } else {
-                        ui.label(format!("{} SSH key(s) available:", identities.len()));
-                        egui::Grid::new("ssh-keys").num_columns(2).striped(true).show(ui, |ui| {
+                } else {
+                    ui.label(format!("{} SSH key(s) available:", identities.len()));
+                    egui::Grid::new("ssh-keys")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
                             for identity in &identities {
                                 ui.strong(&identity.comment);
                                 ui.weak(format!(
-                                    "ssh-ed25519 SHA256:{}",
+                                    "{} SHA256:{}",
+                                    identity.key_type(),
                                     identity.fingerprint_sha256()
                                 ));
                                 ui.end_row();
                             }
                         });
-                    }
-                    for note in &skipped {
-                        ui.colored_label(crate::theme::p().danger, format!("skipped: {note}"));
-                    }
+                }
+                for note in &skipped {
+                    ui.colored_label(crate::theme::p().danger, format!("skipped: {note}"));
+                }
 
+                ui.separator();
+                ui.strong("System SSH Agent");
+                if ui
+                    .checkbox(
+                        &mut app.prefs.ssh_agent_enabled,
+                        "Add keys to the system SSH agent on unlock (remove on lock)",
+                    )
+                    .changed()
+                {
+                    system_toggled = true;
+                }
+                match &system_endpoint {
+                    Some(ep) => {
+                        ui.weak(format!("System agent: {ep}"));
+                    }
+                    None => {
+                        ui.colored_label(
+                            crate::theme::p().warn_fg,
+                            "No system SSH agent detected (SSH_AUTH_SOCK is not set).",
+                        );
+                    }
+                }
+                if app.prefs.ssh_agent_enabled && !app.ssh_system_loaded.is_empty() {
+                    ui.colored_label(
+                        crate::theme::p().accent,
+                        format!(
+                            "Loaded {} key(s) into the system SSH agent — ssh and git can use them automatically.",
+                            app.ssh_system_loaded.len()
+                        ),
+                    );
+                }
+                for err in &app.ssh_system_errors {
+                    ui.colored_label(crate::theme::p().danger, err);
+                }
+                ui.add_space(4.0);
+                if ui.button("Refresh keys").clicked() {
+                    refresh_clicked = true;
+                }
+
+                #[cfg(not(windows))]
+                {
                     ui.separator();
+                    ui.strong("Standalone socket (optional)");
                     if app.ssh_handle.is_some() {
                         ui.label(format!("Serving on: {}", app.ssh_socket));
                         ui.weak(format!("Use: export SSH_AUTH_SOCK={}", app.ssh_socket));
-                        // Refresh the served identities from the live database.
-                        if let Some(pool) = app.ssh_pool.clone() {
-                            let _ = pool.lock().map(|mut p| *p = identities);
-                        }
                         if ui.button("Stop serving").clicked() {
                             stop_clicked = true;
                         }
@@ -1968,23 +2002,46 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 .hint_text("/tmp/friendlypass-ssh-agent.sock"),
                         );
                         r.labelled_by(l.id);
-                        let start = ui.add_enabled(!identities.is_empty(), egui::Button::new("Start serving"));
+                        let start = ui.add_enabled(
+                            !identities.is_empty(),
+                            egui::Button::new("Start serving"),
+                        );
                         if start.clicked() {
                             start_clicked = true;
                         }
                     }
-                    ui.add_space(6.0);
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
-                });
+                }
 
-            if start_clicked {
-                let (pool, _skipped) = app
+                ui.add_space(6.0);
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
+                }
+            });
+
+            if system_toggled {
+                app.save_preferences();
+                if app.prefs.ssh_agent_enabled {
+                    app.sync_system_ssh_agent();
+                } else {
+                    app.unload_system_ssh_agent();
+                }
+            }
+            if refresh_clicked {
+                let fresh = app
                     .db
                     .as_ref()
-                    .map(friendlypass_ssh_agent::pool_from_database)
-                    .unwrap();
+                    .map(friendlypass_ssh_agent::openssh::collect_identities)
+                    .unwrap_or_default();
+                if let Some(pool) = app.ssh_pool.clone() {
+                    let _ = pool.lock().map(|mut p| *p = fresh.0.clone());
+                }
+                app.ssh_dialog_cache = Some(fresh);
+                if app.prefs.ssh_agent_enabled {
+                    app.sync_system_ssh_agent();
+                }
+            }
+            if start_clicked {
+                let pool = std::sync::Arc::new(std::sync::Mutex::new(identities));
                 let path = std::path::PathBuf::from(&app.ssh_socket);
                 match friendlypass_ssh_agent::start(&path, pool.clone()) {
                     Ok(handle) => {
@@ -2004,7 +2061,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             if !close_clicked && open {
                 app.dialog = Dialog::SshAgent;
-            }
+            } else {
+                app.ssh_dialog_cache = None;
             }
         }
         Dialog::Browser => {
@@ -3349,6 +3407,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             app.selected_entries.clear();
                             app.selected_entries.insert(id);
                             app.status = format!("Added SSH key '{title}'");
+                            app.ssh_dialog_cache = None;
                             if let (Some(pool), Some(db)) =
                                 (app.ssh_pool.as_ref(), app.db.as_ref())
                             {
@@ -3357,6 +3416,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 if let Ok(mut guard) = pool.lock() {
                                     *guard = ids;
                                 }
+                            }
+                            if app.prefs.ssh_agent_enabled {
+                                app.sync_system_ssh_agent();
                             }
                         } else {
                             d.error = "Unable to add entry to the selected group.".into();

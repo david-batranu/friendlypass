@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
-use crate::openssh::{parse_public_blob, SshIdentity};
+use crate::openssh::SshIdentity;
 use crate::protocol::{
     encode_failure, encode_identities_answer, encode_sign_response, parse_request, AgentRequest,
 };
@@ -121,9 +121,9 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, pool: &Identity
                 let identities = pool.lock().map(|p| p.clone()).unwrap_or_default();
                 encode_identities_answer(&identities)
             }
-            Ok(AgentRequest::SignRequest { keyblob, data, .. }) => {
+            Ok(AgentRequest::SignRequest { keyblob, data, flags }) => {
                 let identities = pool.lock().map(|p| p.clone()).unwrap_or_default();
-                match sign_matching(&identities, &keyblob, &data) {
+                match sign_matching(&identities, &keyblob, &data, flags) {
                     Some(sig) => encode_sign_response(&sig),
                     None => encode_failure(),
                 }
@@ -137,12 +137,16 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, pool: &Identity
 }
 
 /// Find the identity matching the requested public key blob and sign.
-fn sign_matching(identities: &[SshIdentity], keyblob: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    let (wanted, _) = parse_public_blob(keyblob).ok()?;
+fn sign_matching(
+    identities: &[SshIdentity],
+    keyblob: &[u8],
+    data: &[u8],
+    flags: u32,
+) -> Option<Vec<u8>> {
     identities
         .iter()
-        .find(|identity| identity.public == wanted)
-        .map(|identity| identity.sign(data))
+        .find(|identity| identity.public_blob() == keyblob)
+        .and_then(|identity| identity.sign_with_flags(data, flags).ok())
 }
 
 /// Read one length-prefixed agent message.
@@ -166,11 +170,11 @@ mod tests {
 
     fn test_identity() -> SshIdentity {
         let signing = SigningKey::from_bytes(&[9u8; 32]);
-        SshIdentity {
-            seed: [9u8; 32],
-            public: signing.verifying_key().as_bytes().to_owned(),
-            comment: "agent-test".into(),
-        }
+        SshIdentity::ed25519(
+            [9u8; 32],
+            signing.verifying_key().as_bytes().to_owned(),
+            "agent-test",
+        )
     }
 
     /// Minimal in-process agent client (used by tests and the e2e suite).
@@ -199,12 +203,12 @@ mod tests {
             for _ in 0..n {
                 let blob = r.read_string()?.to_vec();
                 let comment = r.read_string()?.to_vec();
-                let (public, _) = parse_public_blob(&blob)?;
-                out.push(SshIdentity {
-                    seed: [0u8; 32],
+                let (public, _) = crate::openssh::parse_public_blob(&blob)?;
+                out.push(SshIdentity::ed25519(
+                    [0u8; 32],
                     public,
-                    comment: String::from_utf8_lossy(&comment).to_string(),
-                });
+                    String::from_utf8_lossy(&comment).to_string(),
+                ));
             }
             Ok(out)
         }
@@ -237,13 +241,17 @@ mod tests {
         let mut client = TestClient::connect(handle.path()).unwrap();
         let identities = client.request_identities().unwrap();
         assert_eq!(identities.len(), 1);
-        assert_eq!(identities[0].public, identity.public);
+        assert_eq!(identities[0].public_blob(), identity.public_blob());
         assert_eq!(identities[0].comment, "agent-test");
 
         let sig = client
             .sign(&identity.public_blob(), b"session data")
             .unwrap();
-        assert!(crate::openssh::verify(&identity.public, b"session data", &sig));
+        assert!(crate::openssh::verify(
+            &identity.ed25519_public().unwrap(),
+            b"session data",
+            &sig
+        ));
 
         handle.stop();
     }

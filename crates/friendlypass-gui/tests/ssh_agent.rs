@@ -22,11 +22,11 @@ fn ssh_agent_window_serves_real_keys() {
 
     // A deterministic SSH identity, written with our OpenSSH writer.
     let signing = ed25519_dalek::SigningKey::from_bytes(&[0x5A; 32]);
-    let identity = SshIdentity {
-        seed: [0x5A; 32],
-        public: signing.verifying_key().as_bytes().to_owned(),
-        comment: "Server Key".into(),
-    };
+    let identity = SshIdentity::ed25519(
+        [0x5A; 32],
+        signing.verifying_key().as_bytes().to_owned(),
+        "Server Key",
+    );
     let pem = write_private_key(&identity);
 
     let key = DatabaseKey::new().with_password("testpassword");

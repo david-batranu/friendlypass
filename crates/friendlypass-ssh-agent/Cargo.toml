@@ -8,6 +8,12 @@ license.workspace = true
 [dependencies]
 keepass = { version = "0.17", features = ["save_kdbx4"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+ssh-key = { version = "0.6", features = ["encryption", "ed25519", "rsa", "ecdsa"] }
+rsa = { version = "0.9", features = ["sha2", "sha1"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+signature = "2"
+sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 anyhow = "1"

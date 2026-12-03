@@ -124,6 +124,10 @@ pub struct Preferences {
     /// The browser integration's "Allow localhost with passkeys" setting for
     /// development sites.
     pub allow_localhost_passkeys: bool,
+    /// Automatically push database SSH keys into the OS's running SSH agent
+    /// (`$SSH_AUTH_SOCK` on Unix, `\\.\pipe\openssh-ssh-agent` on Windows)
+    /// on unlock, and remove them on lock/exit (KeePassXC-style).
+    pub ssh_agent_enabled: bool,
     /// Per-browser native-messaging manifests (Chrome-family + Firefox).
     pub browser_chrome: bool,
     pub browser_chromium: bool,
@@ -160,6 +164,7 @@ impl Default for Preferences {
             require_approval_for_new_browsers: false,
             passkey_default_group: String::new(),
             allow_localhost_passkeys: false,
+            ssh_agent_enabled: false,
             browser_chrome: true,
             browser_chromium: true,
             browser_brave: true,

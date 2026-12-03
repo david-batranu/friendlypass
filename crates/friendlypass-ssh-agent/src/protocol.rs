@@ -9,10 +9,13 @@ use anyhow::{bail, Result};
 use crate::openssh::{put_string, SshIdentity};
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
+pub const SSH_AGENT_SUCCESS: u8 = 6;
 pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
 pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 pub const SSH_AGENT_REQUEST_IDENTITIES: u8 = 11;
 pub const SSH_AGENT_SIGN_REQUEST: u8 = 13;
+pub const SSH2_AGENTC_ADD_IDENTITY: u8 = 17;
+pub const SSH2_AGENTC_REMOVE_IDENTITY: u8 = 18;
 
 /// Encode a full agent message (with its u32 length prefix).
 pub fn encode_message(body: &[u8]) -> Vec<u8> {
@@ -82,11 +85,11 @@ mod tests {
 
     fn test_identity() -> SshIdentity {
         let signing = SigningKey::from_bytes(&[3u8; 32]);
-        SshIdentity {
-            seed: [3u8; 32],
-            public: signing.verifying_key().as_bytes().to_owned(),
-            comment: "id_ed25519".into(),
-        }
+        SshIdentity::ed25519(
+            [3u8; 32],
+            signing.verifying_key().as_bytes().to_owned(),
+            "id_ed25519",
+        )
     }
 
     #[test]
@@ -100,7 +103,7 @@ mod tests {
         assert_eq!(r.read_u32().unwrap(), 1);
         let blob = r.read_string().unwrap();
         let (public, _) = crate::openssh::parse_public_blob(blob).unwrap();
-        assert_eq!(public, test_identity().public);
+        assert_eq!(Some(public), test_identity().ed25519_public());
         assert_eq!(r.read_string().unwrap(), b"id_ed25519");
     }
 

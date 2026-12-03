@@ -43,7 +43,8 @@ fn main() -> Result<()> {
     println!("Serving {} SSH key(s) on {}", identities.len(), handle.path().display());
     for identity in &identities {
         println!(
-            "  ssh-ed25519 SHA256:{} {}",
+            "  {} SHA256:{} {}",
+            identity.key_type(),
             identity.fingerprint_sha256(),
             identity.comment
         );

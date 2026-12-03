@@ -305,11 +305,7 @@ mod tests {
     fn sample_ed25519(comment: &str) -> (String, String, SshIdentity) {
         let signing = SigningKey::from_bytes(&[42u8; 32]);
         let public = signing.verifying_key().as_bytes().to_owned();
-        let identity = SshIdentity {
-            seed: [42u8; 32],
-            public,
-            comment: comment.to_owned(),
-        };
+        let identity = SshIdentity::ed25519([42u8; 32], public, comment);
         let priv_pem = write_private_key(&identity);
         let pub_line = identity.public_line();
         (priv_pem, pub_line, identity)
@@ -391,7 +387,7 @@ mod tests {
         let (identities, skipped) = collect_identities(&db);
         assert!(skipped.is_empty(), "unexpected skipped: {skipped:?}");
         assert_eq!(identities.len(), 1);
-        assert_eq!(identities[0].public, identity.public);
+        assert_eq!(identities[0].public_blob(), identity.public_blob());
         assert_eq!(identities[0].comment, "Production Deploy Key");
     }
 }

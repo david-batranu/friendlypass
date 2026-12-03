@@ -35,11 +35,11 @@ fn run(cmd: &mut Command) -> String {
 fn make_test_identity() -> (SshIdentity, String) {
     // Deterministic identity, written with our own OpenSSH writer.
     let signing = SigningKey::from_bytes(&[0x42; 32]);
-    let identity = SshIdentity {
-        seed: [0x42; 32],
-        public: signing.verifying_key().as_bytes().to_owned(),
-        comment: "Writer Test".into(),
-    };
+    let identity = SshIdentity::ed25519(
+        [0x42; 32],
+        signing.verifying_key().as_bytes().to_owned(),
+        "Writer Test",
+    );
     let pem = write_private_key(&identity);
     (identity, pem)
 }
@@ -56,7 +56,7 @@ fn real_ssh_keygen_key_is_parsed_by_us() {
     let content = std::fs::read(&key).unwrap();
     assert!(looks_like_private_key(&content), "ssh-keygen output recognized");
     let identity = parse_private_key(&content, "Real Key").unwrap();
-    assert_eq!(identity.public.len(), 32);
+    assert_eq!(identity.ed25519_public().unwrap().len(), 32);
 
     // The public key file ssh-keygen wrote alongside must match our parse.
     let pub_line = std::fs::read_to_string(key.with_extension("pub")).unwrap();
@@ -178,8 +178,9 @@ fn real_ssh_add_lists_keys_served_from_a_database() {
     let (served, _skipped) = openssh::collect_identities(&db);
     assert_eq!(served.len(), 1);
     let sig = served[0].sign(b"auth request");
-    assert!(openssh::verify(&identity.public, b"auth request", &sig));
-    assert!(!openssh::verify(&identity.public, b"other", &sig));
+    let public = identity.ed25519_public().unwrap();
+    assert!(openssh::verify(&public, b"auth request", &sig));
+    assert!(!openssh::verify(&public, b"other", &sig));
 
     let _ = child.kill();
     let _ = child.wait();
@@ -220,4 +221,169 @@ fn library_server_with_real_ssh_add() {
     handle.stop();
     assert!(!socket.exists(), "socket cleaned up on stop");
     let _ = Path::new("/dev/null").exists(); // Path import used
+}
+
+#[test]
+fn real_ssh_keygen_encrypted_rsa_and_ecdsa_keys_are_served_and_sign() {
+    let dir = tempfile::tempdir().unwrap();
+    let rsa_path = dir.path().join("id_rsa");
+    let ecdsa_path = dir.path().join("id_ecdsa");
+
+    run(Command::new("ssh-keygen")
+        .args(["-t", "rsa", "-b", "2048", "-N", "rsa-secret", "-q", "-f"])
+        .arg(&rsa_path)
+        .env_remove("SSH_AUTH_SOCK"));
+    run(Command::new("ssh-keygen")
+        .args(["-t", "ecdsa", "-b", "256", "-N", "ecdsa-secret", "-q", "-f"])
+        .arg(&ecdsa_path)
+        .env_remove("SSH_AUTH_SOCK"));
+
+    let rsa_bytes = std::fs::read(&rsa_path).unwrap();
+    let ecdsa_bytes = std::fs::read(&ecdsa_path).unwrap();
+
+    let mut db = Database::new();
+    {
+        let mut root = db.root_mut();
+        let mut e1 = root.add_entry();
+        e1.set_unprotected(fields::TITLE, "macOS RSA Key");
+        e1.set_protected(fields::PASSWORD, "rsa-secret");
+        e1.add_attachment("id_rsa", Value::unprotected(rsa_bytes));
+    }
+    {
+        let mut root = db.root_mut();
+        let mut e2 = root.add_entry();
+        e2.set_unprotected(fields::TITLE, "ECDSA Key");
+        e2.set_protected(fields::PASSWORD, "ecdsa-secret");
+        e2.add_attachment("id_ecdsa", Value::unprotected(ecdsa_bytes));
+    }
+
+    let (pool, skipped) = friendlypass_ssh_agent::pool_from_database(&db);
+    assert!(skipped.is_empty(), "unexpected skipped: {skipped:?}");
+    let identities = pool.lock().unwrap().clone();
+    assert_eq!(identities.len(), 2);
+
+    let rsa_id = identities.iter().find(|i| i.key_type() == "ssh-rsa").unwrap();
+    let ecdsa_id = identities
+        .iter()
+        .find(|i| i.key_type() == "ecdsa-sha2-nistp256")
+        .unwrap();
+
+    // Verify signing with RSA SHA-256 / SHA-512 flags and ECDSA.
+    let sig_512 = rsa_id
+        .sign_with_flags(b"challenge", openssh::SSH_AGENT_RSA_SHA2_512)
+        .unwrap();
+    let mut r = openssh::BlobReader::new(&sig_512);
+    assert_eq!(r.read_string().unwrap(), b"rsa-sha2-512");
+    assert_eq!(r.read_string().unwrap().len(), 256);
+
+    let sig_256 = rsa_id
+        .sign_with_flags(b"challenge", openssh::SSH_AGENT_RSA_SHA2_256)
+        .unwrap();
+    let mut r = openssh::BlobReader::new(&sig_256);
+    assert_eq!(r.read_string().unwrap(), b"rsa-sha2-256");
+
+    let sig_ecdsa = ecdsa_id.sign_with_flags(b"challenge", 0).unwrap();
+    let mut r = openssh::BlobReader::new(&sig_ecdsa);
+    assert_eq!(r.read_string().unwrap(), b"ecdsa-sha2-nistp256");
+
+    // Serve over Unix socket and verify REAL `ssh-add -l` lists both keys.
+    let socket = dir.path().join("rsa-ecdsa.sock");
+    let handle = server::spawn(&socket, pool).unwrap();
+    let listing = run(
+        Command::new("ssh-add")
+            .arg("-l")
+            .env("SSH_AUTH_SOCK", handle.path()),
+    );
+    assert!(
+        listing.contains(&format!("SHA256:{}", rsa_id.fingerprint_sha256()))
+            && listing.contains("macOS RSA Key"),
+        "ssh-add -l missing RSA key: {listing}"
+    );
+    assert!(
+        listing.contains(&format!("SHA256:{}", ecdsa_id.fingerprint_sha256()))
+            && listing.contains("ECDSA Key"),
+        "ssh-add -l missing ECDSA key: {listing}"
+    );
+    handle.stop();
+}
+
+#[test]
+fn client_pushes_and_removes_ed25519_rsa_and_ecdsa_keys_in_real_ssh_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("system-agent.sock");
+
+    // Start a real OS `ssh-agent` in the foreground bound to `sock`.
+    let mut agent = Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn real ssh-agent");
+
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock.exists(), "real ssh-agent socket did not appear");
+
+    // Generate Ed25519, RSA, and ECDSA P-256 keys with real `ssh-keygen`.
+    let ed_path = dir.path().join("id_ed25519");
+    let rsa_path = dir.path().join("id_rsa");
+    let ecdsa_path = dir.path().join("id_ecdsa");
+    run(Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "p1", "-q", "-f"])
+        .arg(&ed_path)
+        .env_remove("SSH_AUTH_SOCK"));
+    run(Command::new("ssh-keygen")
+        .args(["-t", "rsa", "-b", "2048", "-N", "p2", "-q", "-f"])
+        .arg(&rsa_path)
+        .env_remove("SSH_AUTH_SOCK"));
+    run(Command::new("ssh-keygen")
+        .args(["-t", "ecdsa", "-b", "256", "-N", "p3", "-q", "-f"])
+        .arg(&ecdsa_path)
+        .env_remove("SSH_AUTH_SOCK"));
+
+    let identities = vec![
+        openssh::parse_private_key_with_passphrase(&std::fs::read(&ed_path).unwrap(), Some("p1"), "ED Key")
+            .unwrap(),
+        openssh::parse_private_key_with_passphrase(&std::fs::read(&rsa_path).unwrap(), Some("p2"), "RSA Key")
+            .unwrap(),
+        openssh::parse_private_key_with_passphrase(&std::fs::read(&ecdsa_path).unwrap(), Some("p3"), "ECDSA Key")
+            .unwrap(),
+    ];
+
+    let endpoint = sock.display().to_string();
+    let (added, errors) = friendlypass_ssh_agent::client::add_identities(&endpoint, &identities);
+    assert!(errors.is_empty(), "errors adding identities: {errors:?}");
+    assert_eq!(added.len(), 3);
+
+    // Real `ssh-add -l` must list all 3 keys with matching SHA-256 fingerprints.
+    let listing = run(Command::new("ssh-add").arg("-l").env("SSH_AUTH_SOCK", &sock));
+    for id in &identities {
+        assert!(
+            listing.contains(&format!("SHA256:{}", id.fingerprint_sha256())),
+            "ssh-add -l missing {} ({}):\n{listing}",
+            id.key_type(),
+            id.fingerprint_sha256()
+        );
+    }
+
+    // Removing them clears the agent cleanly.
+    friendlypass_ssh_agent::client::remove_identities(&endpoint, &added);
+    let after = Command::new("ssh-add")
+        .arg("-l")
+        .env("SSH_AUTH_SOCK", &sock)
+        .output()
+        .unwrap();
+    let after_out = String::from_utf8_lossy(&after.stdout);
+    assert!(
+        after_out.contains("The agent has no identities") || !after.status.success(),
+        "expected empty agent after remove, got: {after_out}"
+    );
+
+    let _ = agent.kill();
+    let _ = agent.wait();
 }

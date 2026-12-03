@@ -9,6 +9,7 @@
 //! Supported subset: unencrypted `ssh-ed25519` keys. RSA/ECDSA and
 //! passphrase-encrypted keys are detected and skipped with a notice.
 
+pub mod client;
 pub mod openssh;
 pub mod protocol;
 // The agent serves over a Unix domain socket. Windows has no Unix sockets, so
